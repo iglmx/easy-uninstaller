@@ -1,0 +1,42 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-appimage:
+    name: Compilar AppImage (Linux x86_64)
+    # Ubuntu 22.04 usa glibc 2.35, lo que permite ejecutar la AppImage en más
+    # distribuciones que si se compilara en una versión más reciente.
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Instalar Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Caché de Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Construir AppImage
+        run: ./packaging/build-appimage.sh
+
+      - name: Subir artefacto de la ejecución
+        uses: actions/upload-artifact@v4
+        with:
+          name: uninstaller-appimage-x86_64
+          path: dist/*.AppImage
+
+      - name: Publicar AppImage en GitHub Releases
+        uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          generate_release_notes: true
+          files: dist/*.AppImage
