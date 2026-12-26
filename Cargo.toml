@@ -1,6 +1,6 @@
 [package]
 name = "uninstaller"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Aplicación de escritorio para listar y desinstalar aplicaciones de usuario en Linux (paquetes nativos y Flatpak)"
 license = "MIT"

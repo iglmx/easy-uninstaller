@@ -66,8 +66,8 @@ Descarga `uninstaller-<versión>-x86_64.AppImage` desde la sección **Releases**
 de GitHub, dale permiso de ejecución y ejecútala:
 
 ```bash
-chmod +x uninstaller-0.1.0-x86_64.AppImage
-./uninstaller-0.1.0-x86_64.AppImage
+chmod +x uninstaller-0.1.1-x86_64.AppImage
+./uninstaller-0.1.1-x86_64.AppImage
 ```
 
 Puedes mover el archivo donde quieras (por ejemplo `~/Aplicaciones/`) y crear un
@@ -81,7 +81,7 @@ Notas:
   sí puede requerir `libfuse2` (Debian/Ubuntu) o `fuse-libs` (Fedora). Si tu
   sistema no lo tiene, puedes ejecutarla sin FUSE con:
   ```bash
-  APPIMAGE_EXTRACT_AND_RUN=1 ./uninstaller-0.1.0-x86_64.AppImage
+  APPIMAGE_EXTRACT_AND_RUN=1 ./uninstaller-0.1.1-x86_64.AppImage
   ```
 - Las operaciones de desinstalación de paquetes nativos siguen solicitando
   autorización mediante `pkexec`/polkit, y Flatpak gestiona sus propios permisos.
@@ -102,7 +102,7 @@ script descarga `appimagetool` en `target/tools/`.
 El resultado queda en:
 
 ```
-dist/uninstaller-0.1.0-x86_64.AppImage
+dist/uninstaller-0.1.1-x86_64.AppImage
 ```
 
 El script:
@@ -143,12 +143,12 @@ sudo apt install build-essential pkg-config libxcb1-dev libxkbcommon-dev \
 
 ## Descargas desde GitHub Releases
 
-Al publicar una etiqueta `v*` (por ejemplo `v0.1.0`), el flujo de trabajo
+Al publicar una etiqueta `v*` (por ejemplo `v0.1.1`), el flujo de trabajo
 `.github/workflows/release.yml` compila la AppImage en Ubuntu 22.04 y la adjunta
 a la Release de GitHub con el nombre:
 
 ```
-uninstaller-0.1.0-x86_64.AppImage
+uninstaller-0.1.1-x86_64.AppImage
 ```
 
 Recuerda actualizar `version` en `Cargo.toml` antes de crear la etiqueta.
