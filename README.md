@@ -43,6 +43,11 @@ la aplicación activa el modo atómico:
   desinstalan con `rpm-ostree` en lugar de `dnf`.
 - Los paquetes de la **imagen base** se eliminan con
   `pkexec rpm-ostree override remove <paquetes...>`.
+- Antes de ejecutar `rpm-ostree`, se consultan las dependencias instaladas con
+  `rpm` y se incluyen automáticamente los paquetes que dependen de los
+  seleccionados (por ejemplo, al quitar `firefox` se añade `firefox-langpacks`, y
+  al quitar `kde-connect` se añade `kde-connect-libs`) para que la transacción
+  resuelva correctamente.
 - Los paquetes instalados en **capas** (`rpm-ostree install`) se quitan con
   `pkexec rpm-ostree uninstall <paquetes...>`.
 - Si hay ambos tipos, se agrupan en una sola operación privilegiada.

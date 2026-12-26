@@ -1,5 +1,6 @@
 //! Módulo C: ejecución de desinstalaciones, batching con `pkexec` y limpieza.
 
+use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc;
@@ -60,6 +61,9 @@ pub enum UninstallError {
 
     #[error("No se pudo consultar el estado de rpm-ostree: {0}")]
     RpmOstreeStatus(String),
+
+    #[error("No se pudieron consultar las dependencias instaladas con rpm: {0}")]
+    DependencyQuery(String),
 
     #[error(
         "No se pudo completar la operación privilegiada: autenticación cancelada o denegada, o comando no disponible (pkexec devolvió {code})."
@@ -334,6 +338,145 @@ fn layered_uninstall_selector(package: &str, state: &RpmOstreeState) -> Option<S
         .cloned()
 }
 
+/// Amplía un conjunto inicial de paquetes con todos los paquetes instalados que
+/// dependen de ellos, directa o transitivamente.
+///
+/// En sistemas atómicos `rpm-ostree override remove` no elimina automáticamente
+/// los dependientes de un paquete de la imagen base (por ejemplo,
+/// `firefox-langpacks` requiere `firefox`). Sin incluirlos, la transacción falla
+/// al resolver dependencias.
+fn expand_with_dependents<F>(
+    initial: &[String],
+    mut dependents_of: F,
+) -> Result<Vec<String>, UninstallError>
+where
+    F: FnMut(&str) -> Result<Vec<String>, UninstallError>,
+{
+    let mut packages = BTreeSet::new();
+    let mut queue = Vec::new();
+    for package in initial {
+        if packages.insert(package.clone()) {
+            queue.push(package.clone());
+        }
+    }
+
+    let mut index = 0;
+    while index < queue.len() {
+        let package = queue[index].clone();
+        index += 1;
+        for dependent in dependents_of(&package)? {
+            if dependent == package || !is_valid_package_name(&dependent) {
+                continue;
+            }
+            if packages.insert(dependent.clone()) {
+                queue.push(dependent);
+            }
+        }
+    }
+
+    Ok(packages.into_iter().collect())
+}
+
+/// Obtiene los paquetes instalados que requieren `package`.
+fn rpm_dependents_of(package: &str) -> Result<Vec<String>, UninstallError> {
+    let mut terms = rpm_provided_capabilities(package)?;
+    terms.push(package.to_string());
+    terms.extend(rpm_owned_files(package)?);
+    terms.sort();
+    terms.dedup();
+    query_rpm_whatrequires(&terms)
+}
+
+fn rpm_provided_capabilities(package: &str) -> Result<Vec<String>, UninstallError> {
+    let output = Command::new("rpm")
+        .args(["-q", "--qf", "[%{PROVIDENAME}\n]", "--", package])
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| {
+            UninstallError::DependencyQuery(format!(
+                "no se pudo ejecutar `rpm` para consultar capacidades de `{package}`: {error}"
+            ))
+        })?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(UninstallError::DependencyQuery(format!(
+            "`rpm -q --provides {package}` falló: {detail}"
+        )));
+    }
+    Ok(parse_rpm_query_lines(&output.stdout))
+}
+
+fn rpm_owned_files(package: &str) -> Result<Vec<String>, UninstallError> {
+    let output = Command::new("rpm")
+        .args(["-q", "--list", "--", package])
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| {
+            UninstallError::DependencyQuery(format!(
+                "no se pudo ejecutar `rpm` para consultar archivos de `{package}`: {error}"
+            ))
+        })?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(UninstallError::DependencyQuery(format!(
+            "`rpm -q --list {package}` falló: {detail}"
+        )));
+    }
+    Ok(parse_rpm_query_lines(&output.stdout))
+}
+
+fn query_rpm_whatrequires(terms: &[String]) -> Result<Vec<String>, UninstallError> {
+    const CHUNK_SIZE: usize = 200;
+    let mut dependents = BTreeSet::new();
+
+    for chunk in terms.chunks(CHUNK_SIZE) {
+        let output = Command::new("rpm")
+            .args(["-q", "--whatrequires", "--qf", "%{NAME}\n", "--"])
+            .args(chunk)
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|error| {
+                UninstallError::DependencyQuery(format!(
+                    "no se pudo ejecutar `rpm --whatrequires`: {error}"
+                ))
+            })?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if output.status.code() != Some(1) || !stderr.trim().is_empty() {
+                return Err(UninstallError::DependencyQuery(format!(
+                    "`rpm --whatrequires` falló: {}",
+                    if stderr.trim().is_empty() {
+                        describe_status(output.status)
+                    } else {
+                        stderr.trim().to_string()
+                    }
+                )));
+            }
+        }
+
+        for name in parse_rpm_query_lines(&output.stdout) {
+            if is_valid_package_name(&name) {
+                dependents.insert(name);
+            }
+        }
+    }
+
+    Ok(dependents.into_iter().collect())
+}
+
+fn parse_rpm_query_lines(bytes: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 /// Ejecuta la desinstalación completa, emitiendo los logs en tiempo real.
 ///
 /// Debe invocarse desde un hilo de trabajo. Los comandos se ejecutan en serie y
@@ -377,8 +520,31 @@ where
                 log(LogLine::info(
                     "Sistema atómico Fedora detectado: se usará rpm-ostree. Los cambios se aplicarán en el próximo reinicio.",
                 ));
+
+                // `rpm-ostree override remove` no elimina dependientes de forma
+                // automática: si un paquete de la imagen base requiere al que se
+                // quita, la transacción falla en la resolución de dependencias.
+                let expanded_packages = expand_with_dependents(&active, rpm_dependents_of)?;
+                let added_dependents: Vec<String> = expanded_packages
+                    .iter()
+                    .filter(|package| !active.contains(package))
+                    .cloned()
+                    .collect();
+                if !added_dependents.is_empty() {
+                    log(LogLine::info(format!(
+                        "Se incluyen también los paquetes que dependen de la selección: {}",
+                        added_dependents.join(", ")
+                    )));
+                }
+
+                let packages_to_remove: Vec<String> = expanded_packages
+                    .iter()
+                    .filter(|package| !state.is_pending_removal(package))
+                    .cloned()
+                    .collect();
+
                 let (base_packages, layered_packages) =
-                    classify_rpm_ostree_packages(&active, &state);
+                    classify_rpm_ostree_packages(&packages_to_remove, &state);
                 if !base_packages.is_empty() {
                     log(LogLine::info(format!(
                         "Paquetes de la imagen base (rpm-ostree override remove): {}",
@@ -398,7 +564,7 @@ where
                 }
 
                 outcome.reboot_required = true;
-                outcome.pending_removals.extend(active);
+                outcome.pending_removals.extend(expanded_packages);
                 log(LogLine::info(
                     "Cambios preparados con rpm-ostree. Reinicia el equipo para aplicar la desinstalación.",
                 ));
@@ -769,6 +935,43 @@ mod tests {
             classify_rpm_ostree_packages(&names(&["gnome-weather", "htop", "gnome-maps"]), &state);
         assert_eq!(base, names(&["gnome-weather", "gnome-maps"]));
         assert_eq!(layered, names(&["htop"]));
+    }
+
+    #[test]
+    fn amplia_paquetes_con_dependientes_transitivos() {
+        let initial = names(&["firefox", "kde-connect"]);
+        let expanded = expand_with_dependents(&initial, |package| {
+            let dependents = match package {
+                "firefox" => names(&["firefox-langpacks"]),
+                "kde-connect" => names(&["kde-connect-libs"]),
+                "firefox-langpacks" => names(&["firefox-langpacks", "meta-firefox"]),
+                _ => Vec::new(),
+            };
+            Ok(dependents)
+        })
+        .unwrap();
+
+        assert_eq!(
+            expanded,
+            names(&[
+                "firefox",
+                "firefox-langpacks",
+                "kde-connect",
+                "kde-connect-libs",
+                "meta-firefox"
+            ])
+        );
+    }
+
+    #[test]
+    fn propaga_errores_al_ampliar_dependientes() {
+        let initial = names(&["firefox"]);
+        let result = expand_with_dependents(&initial, |_| {
+            Err(UninstallError::DependencyQuery(
+                "fallo simulado".to_string(),
+            ))
+        });
+        assert!(matches!(result, Err(UninstallError::DependencyQuery(_))));
     }
 
     #[test]
