@@ -444,18 +444,10 @@ fn query_rpm_whatrequires(terms: &[String]) -> Result<Vec<String>, UninstallErro
                 ))
             })?;
 
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            if output.status.code() != Some(1) || !stderr.trim().is_empty() {
-                return Err(UninstallError::DependencyQuery(format!(
-                    "`rpm --whatrequires` falló: {}",
-                    if stderr.trim().is_empty() {
-                        describe_status(output.status)
-                    } else {
-                        stderr.trim().to_string()
-                    }
-                )));
-            }
+        if let Some(detail) = rpm_whatrequires_failure(output.status, &output.stderr) {
+            return Err(UninstallError::DependencyQuery(format!(
+                "`rpm --whatrequires` falló: {detail}"
+            )));
         }
 
         for name in parse_rpm_query_lines(&output.stdout) {
@@ -475,6 +467,26 @@ fn parse_rpm_query_lines(bytes: &[u8]) -> Vec<String> {
         .filter(|line| !line.is_empty())
         .map(str::to_string)
         .collect()
+}
+
+/// Interpreta un fallo de `rpm -q --whatrequires`.
+///
+/// RPM devuelve como código de salida el número de capacidades sin ninguna
+/// coincidencia (hasta 254) y escribe el aviso en stdout. Ese caso no es un
+/// error real; solo lo es una salida por stderr o una terminación por señal.
+fn rpm_whatrequires_failure(status: ExitStatus, stderr: &[u8]) -> Option<String> {
+    if status.success() {
+        return None;
+    }
+    let detail = String::from_utf8_lossy(stderr).trim().to_string();
+    if detail.is_empty() && status.code().is_some() {
+        return None;
+    }
+    Some(if detail.is_empty() {
+        describe_status(status)
+    } else {
+        detail
+    })
 }
 
 /// Ejecuta la desinstalación completa, emitiendo los logs en tiempo real.
@@ -960,6 +972,26 @@ mod tests {
                 "kde-connect-libs",
                 "meta-firefox"
             ])
+        );
+    }
+
+    #[test]
+    fn tolera_codigo_de_salida_por_capacidades_sin_coincidencias() {
+        let status = |code: &str| {
+            Command::new("sh")
+                .arg("-c")
+                .arg(format!("exit {code}"))
+                .status()
+                .unwrap()
+        };
+
+        // RPM usa como código el número de capacidades no encontradas.
+        assert_eq!(rpm_whatrequires_failure(status("107"), b""), None);
+        assert_eq!(rpm_whatrequires_failure(status("254"), b"   \n"), None);
+        assert_eq!(rpm_whatrequires_failure(status("0"), b""), None);
+        assert_eq!(
+            rpm_whatrequires_failure(status("2"), b"error real\n"),
+            Some("error real".to_string())
         );
     }
 
